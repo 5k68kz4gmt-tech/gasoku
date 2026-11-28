@@ -117,8 +117,15 @@ const MAX_ROUTE = 40;
 const GOGO = "https://gogo.gs/api/shop/around";
 const FUEL_MODE = {regular:0, premium:1, diesel:2};
 const MANUAL_FRESH = 3*86400*1000;
+const BRANDS = {"3":"ENEOS","8":"apollostation","6":"コスモ石油","4":"KYGNUS","11":"SOLATO","14":"carenex","15":"三菱商事エネルギー","12":"JA-SS","99":"独自・その他"};
+const KINDS = {card:"クレジットカード", qr:"コード決済", brand:"系列カード・アプリ", point:"ポイントカード（併用）"};
+const DEFAULT_PAYMENTS = () => [
+  {id:"p1", name:"三井住友カード ゴールドNL", kind:"card", rate:0.5, perL:0, brands:[], on:true},
+  {id:"p2", name:"エポスゴールド", kind:"card", rate:0.5, perL:0, brands:[], on:true},
+  {id:"p3", name:"セゾンアメックス ゴールド", kind:"card", rate:0.5, perL:0, brands:[], on:true}
+];
 
-const defaults = () => ({prices:{}, records:[], settings:{fuel:"regular",liters:30,kmpl:12,round:true,radius:5}, cache:null});
+const defaults = () => ({prices:{}, records:[], payments:DEFAULT_PAYMENTS(), flags:{}, settings:{fuel:"regular",liters:30,kmpl:12,round:true,radius:5,payFilter:""}, cache:null});
 let db = defaults();
 try { const s = JSON.parse(localStorage.getItem(STORE_KEY)); if (s) db = {...defaults(), ...s, settings:{...defaults().settings, ...(s.settings||{})}}; } catch(e) {}
 const save = () => { try { localStorage.setItem(STORE_KEY, JSON.stringify(db)); } catch(e) { toast("保存できませんでした"); } };
@@ -184,8 +191,40 @@ function priceFor(s, fuel){
   return gogo || mine;
 }
 const isOld = p => p && p.src === "me" && stale(p.at);
+/* ---------- 支払い方法 ---------- */
+const flagsOf = s => db.flags[s.key] || {};
+function usable(m, s){
+  if (!m.on) return false;
+  if (m.brands && m.brands.length && !m.brands.includes(String(s.brand))) return false;
+  if (m.kind === "qr") return !!s.qr;
+  if (m.kind === "card") return !flagsOf(s).noCard;
+  return true;
+}
+const saving = (m, p) => p * (+m.rate || 0) / 100 + (+m.perL || 0);
+/* いちばん得な支払い1つ＋併用できるポイントを足して、実質の単価を出す */
+function payFor(s, p){
+  let best = null, bs = 0;
+  for (const m of db.payments) if (m.kind !== "point" && usable(m, s)) { const v = saving(m, p); if (v > bs) { bs = v; best = m; } }
+  const pts = db.payments.filter(m => m.kind === "point" && usable(m, s));
+  const ps = pts.reduce((a, m) => a + saving(m, p), 0);
+  return {best, bs, pts, ps, eff: p - bs - ps};
+}
+const payLabel = pay => [pay.best && pay.best.name, ...pay.pts.map(m => m.name)].filter(Boolean).join(" ＋ ") + ` で −${(pay.bs + pay.ps).toFixed(1)}円/L`;
+function passFilter(s){
+  const f = db.settings.payFilter;
+  if (!f) return true;
+  if (f === "qr") return !!s.qr;
+  if (f === "card") return !flagsOf(s).noCard;
+  const m = db.payments.find(x => x.id === f);
+  return m ? usable({...m, on:true}, s) : true;
+}
+function filterSelect(){
+  const f = db.settings.payFilter || "";
+  const opts = [["", "すべて"], ["card", "クレジットカードが使える"], ["qr", "コード決済が使える"], ...db.payments.filter(m => m.on).map(m => [m.id, m.name + "が使える"])];
+  return `<select id="pay-filter">${opts.map(([v, l]) => `<option value="${esc(v)}" ${v === f ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
+}
 function ranked(c){
-  return st.stations.map(s => { const p = priceFor(s, c.fuel); return {s, p, c: p ? cost(c, p.v, bestDist(s)) : null}; })
+  return st.stations.filter(passFilter).map(s => { const p = priceFor(s, c.fuel); const pay = p ? payFor(s, p.v) : null; return {s, p, pay, c: p ? cost(c, pay.eff, bestDist(s)) : null}; })
     .sort((a,b) => a.c && b.c ? a.c.total - b.c.total : a.c ? -1 : b.c ? 1 : bestDist(a.s) - bestDist(b.s));
 }
 function setPrice(s, fuel, v, at = Date.now()){
@@ -222,15 +261,16 @@ const decode = s => { const t = document.createElement("textarea"); t.innerHTML 
 async function gogoSearch(loc){
   const fuel = db.settings.fuel;
   const url = `${GOGO}?limit=100&lat=${loc.lat}&lon=${loc.lon}&zoom=13&price_mode=${FUEL_MODE[fuel]}&self=0&staff=0&open_24h=0&service_1=0&photo=0&qr=0&photo_date=0&reservation=0&tirehood=0&dist=${db.settings.radius}&dist_unit=km`;
-  const r = await fetch(url, {signal:AbortSignal.timeout(12000)});
+  const [r, rq] = await Promise.all([fetch(url, {signal:AbortSignal.timeout(12000)}), fetch(url.replace("&qr=0", "&qr=1"), {signal:AbortSignal.timeout(12000)}).catch(() => null)]);
   const j = await r.json();
+  const qrIds = new Set(rq ? (((await rq.json().catch(() => null))?.result?.shops) || []).map(x => String(x.ss_id)) : []);
   if (j.status !== "ok" || !j.result?.shops) throw new Error("gogo");
   st.source = "gogo";
   return j.result.shops.map(x => {
     const lat = +x.lat, lon = +x.lon, mv = x.marker_view || "";
     const name = decode((mv.match(/alt="([^"]*)"/) || [])[1] || "ガソリンスタンド");
     const p = parseFloat((mv.match(/mb-0">\s*([\d.]+)\s*</) || [])[1]);
-    return {key:"gogo/" + x.ss_id, gogoId:String(x.ss_id), name, brand:"", lat, lon, straight:hav(loc, {lat, lon}), route:null, time:null, gogo: isFinite(p) ? p : null, gogoFuel: fuel};
+    return {key:"gogo/" + x.ss_id, gogoId:String(x.ss_id), name, brand:(mv.match(/pin_(\d+)_/) || [])[1] || "", qr:qrIds.has(String(x.ss_id)), lat, lon, straight:hav(loc, {lat, lon}), route:null, time:null, gogo: isFinite(p) ? p : null, gogoFuel: fuel};
   }).filter(s => isFinite(s.lat) && !/灯油限定/.test(s.name)).sort((a,b) => a.straight - b.straight).slice(0, 80);
 }
 /* gogo.gsが使えないときの予備（OpenStreetMap。価格なし） */
@@ -325,13 +365,14 @@ function renderRank(){
   let h = `<div class="card">
     <div class="row"><div class="l">条件</div><div class="r">${FUEL_LABEL[c.fuel]} ${c.liters}L</div></div>
     <div class="row"><div class="l">燃費</div><div class="r num">${c.kmpl.toFixed(1)} km/L <span class="tiny">${c.measured ? "（記録から）" : "（設定値）"}</span></div></div>
-    <div class="row"><div class="l">移動ガソリン代</div><div class="r">${c.round ? "往復" : "片道"}で計算</div></div></div>`;
+    <div class="row"><div class="l">移動ガソリン代</div><div class="r">${c.round ? "往復" : "片道"}で計算</div></div>
+    <div class="row"><div class="l">支払い方法で絞り込む</div>${filterSelect()}</div></div>`;
 
   const last = [...db.records].sort((a,b) => b.date - a.date)[0];
   if (last) {
     const s = st.stations.find(x => x.key === last.key) || lastStationObj(last);
     const p = priceFor(s, c.fuel)?.v ?? last.price;
-    const k = cost(c, p, bestDist(s));
+    const k = cost(c, payFor(s, p).eff, bestDist(s));
     const diff = bestTotal != null ? k.total - bestTotal : null;
     h += `<div class="card"><h2>前回給油したスタンド</h2><div class="row tap" data-open="${esc(s.key)}"><div class="l">
       <div class="b">↺ ${esc(last.name)} <span class="num" style="float:right">${price(p)}円</span></div>
@@ -341,15 +382,16 @@ function renderRank(){
     </div></div></div>`;
   }
 
-  h += `<div class="card"><h2>合計が安い順（給油代＋移動ガソリン代）</h2>`;
-  if (!list.length) h += `<div class="empty">${esc(st.searching ? "探しています…" : st.error || "右上の「更新」で近くのガソスタを探します")}</div>`;
+  h += `<div class="card"><h2>合計が安い順（給油代＋移動ガソリン代−支払いの還元）</h2>`;
+  if (!list.length) h += `<div class="empty">${esc(st.searching ? "探しています…" : st.error || (db.settings.payFilter && st.stations.length ? "選んだ支払い方法が使えるスタンドはありません" : "右上の「更新」で近くのガソスタを探します"))}</div>`;
   let n = 0;
   for (const x of list) {
     const rank = x.c ? ++n : null;
     h += `<div class="row tap" data-open="${esc(x.s.key)}">
       <div class="rank ${rank === 1 ? "first" : ""}">${rank ?? "−"}</div>
       <div class="l"><div class="b">${esc(x.s.name)} ${x.p ? `<span class="num ${isOld(x.p) ? "orange" : ""}" style="float:right">${price(x.p.v)}円</span>` : ""}</div>
-        <div class="tiny">${estMark(x.s)}${dist(bestDist(x.s))}${x.s.time ? ` ・ ${Math.max(1, Math.round(x.s.time/60))}分` : ""}${x.p ? (x.p.src === "gogo" ? " ・ 価格 gogo.gs" : ` ・ 自分の価格 ${rel(x.p.at)}`) : ""}</div>
+        <div class="tiny">${BRANDS[x.s.brand] ? esc(BRANDS[x.s.brand]) + " ・ " : ""}${x.s.qr ? "コード決済可 ・ " : ""}${estMark(x.s)}${dist(bestDist(x.s))}${x.s.time ? ` ・ ${Math.max(1, Math.round(x.s.time/60))}分` : ""}${x.p ? (x.p.src === "gogo" ? " ・ 価格 gogo.gs" : ` ・ 自分の価格 ${rel(x.p.at)}`) : ""}</div>
+        ${x.c && (x.pay.best || x.pay.pts.length) ? `<div class="tiny green">${esc(payLabel(x.pay))}</div>` : ""}
         ${x.c ? `<div class="small">移動 ${yen(x.c.travel)} ・ 実質 ${x.c.eff.toFixed(1)}円/L<span style="float:right" class="num"><b>${yen(x.c.total)}</b>${rank > 1 ? ` <span class="orange tiny">${signedYen(x.c.total - bestTotal)}</span>` : ""}</span></div>`
               : `<div class="small blue">価格未登録 — タップして入力</div>`}
       </div></div>`;
@@ -401,6 +443,17 @@ function renderSet(){
     <div class="card"><h2>計算と検索</h2>
     <div class="row"><div class="l">移動ガソリン代を往復で計算</div><input type="checkbox" id="s-round" ${s.round ? "checked" : ""}></div>
     <div class="row"><div class="l">検索範囲</div><input id="s-radius" inputmode="numeric" value="${s.radius}"> km</div></div>
+    <div class="card"><h2>自分の支払い方法</h2>
+    <div class="row small">還元率（%）と1Lあたりの値引き（円）を入れてください。系列を選ぶと、その系列のスタンドでだけ使える扱いになります。</div>
+    ${db.payments.map((m, i) => `<div class="pay" data-i="${i}">
+      <div class="row"><input class="pm-name" value="${esc(m.name)}" style="text-align:left;flex:1;width:auto" placeholder="名前"><input type="checkbox" class="pm-on" ${m.on ? "checked" : ""}></div>
+      <div class="row" style="flex-wrap:wrap"><select class="pm-kind">${Object.entries(KINDS).map(([k, l]) => `<option value="${k}" ${k === m.kind ? "selected" : ""}>${l}</option>`).join("")}</select>
+        <span><input class="pm-rate" inputmode="decimal" value="${m.rate || ""}" placeholder="0" style="width:56px">%</span>
+        <span><input class="pm-perl" inputmode="decimal" value="${m.perL || ""}" placeholder="0" style="width:56px">円/L引き</span></div>
+      <div class="row small" style="flex-wrap:wrap;gap:6px 14px">${Object.entries(BRANDS).map(([k, l]) => `<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" class="pm-brand" value="${k}" ${m.brands && m.brands.includes(k) ? "checked" : ""}>${l}</label>`).join("")}</div>
+      <div class="row"><button class="del pm-del">この支払い方法を削除</button></div></div>`).join("")}
+    <div class="row"><button class="btn sec" id="pm-add">＋ 支払い方法を追加</button></div>
+    <div class="tiny" style="padding:6px 0 10px">系列を1つも選ばなければ、どのスタンドでも使える扱いです。「ポイントカード（併用）」は支払いとは別に上乗せして計算します。還元率の初期値は目安なので、自分のカードの条件に合わせて直してください。</div></div>
     <div class="card"><h2>計算方法</h2><div class="row small">合計 ＝ 価格 ×（入れる量 ＋ 移動で使う量）<br>移動で使う量 ＝ 道のり距離（往復）÷ 燃費<br>燃費は給油記録（満タン＋距離計）から計算できればそちらを優先します。</div></div>
     <div class="card"><h2>データのバックアップ</h2>
     <div class="row small">記録はこのiPhoneの中だけに保存されます。機種変更の前などに書き出しておくと安心です。</div>
@@ -413,8 +466,20 @@ function renderSet(){
   bind("s-kmpl", t => { const v = num(t.value); if (v > 0 && v <= 60) s.kmpl = v; });
   bind("s-round", t => s.round = t.checked);
   bind("s-radius", t => { const v = num(t.value); if (v >= 1 && v <= 30) s.radius = Math.round(v); });
+  const pmSave = msg => { save(); renderAll(true); if (msg) toast("保存しました"); };
+  document.querySelectorAll("#set .pay").forEach(el => {
+    const m = db.payments[+el.dataset.i];
+    el.querySelector(".pm-name").onchange = e => { m.name = e.target.value.trim() || "支払い方法"; pmSave(1); };
+    el.querySelector(".pm-on").onchange = e => { m.on = e.target.checked; pmSave(1); };
+    el.querySelector(".pm-kind").onchange = e => { m.kind = e.target.value; pmSave(1); };
+    el.querySelector(".pm-rate").onchange = e => { const v = num(e.target.value); m.rate = v > 0 && v < 50 ? v : 0; pmSave(1); };
+    el.querySelector(".pm-perl").onchange = e => { const v = num(e.target.value); m.perL = v > 0 && v < 100 ? v : 0; pmSave(1); };
+    el.querySelectorAll(".pm-brand").forEach(cb => cb.onchange = () => { m.brands = [...el.querySelectorAll(".pm-brand:checked")].map(x => x.value); pmSave(1); });
+    el.querySelector(".pm-del").onclick = () => { if (confirm(`「${m.name}」を削除しますか？`)) { db.payments.splice(+el.dataset.i, 1); save(); renderSet(); renderAll(true); } };
+  });
+  $("pm-add").onclick = () => { db.payments.push({id:"p" + Date.now().toString(36), name:"新しい支払い方法", kind:"card", rate:0, perL:0, brands:[], on:true}); save(); renderSet(); };
   $("export").onclick = () => {
-    const blob = new Blob([JSON.stringify({prices:db.prices, records:db.records, settings:db.settings}, null, 1)], {type:"application/json"});
+    const blob = new Blob([JSON.stringify({prices:db.prices, records:db.records, payments:db.payments, flags:db.flags, settings:db.settings}, null, 1)], {type:"application/json"});
     const a = document.createElement("a"); a.href = URL.createObjectURL(blob);
     a.download = `gasoku-backup-${new Date().toISOString().slice(0,10)}.json`; a.click();
   };
@@ -422,7 +487,7 @@ function renderSet(){
     const f = e.target.files[0]; if (!f) return;
     try { const j = JSON.parse(await f.text());
       if (!j.records || !j.prices) throw 0;
-      db = {...defaults(), prices:j.prices, records:j.records, settings:{...defaults().settings, ...j.settings}, cache:db.cache};
+      db = {...defaults(), prices:j.prices, records:j.records, payments:j.payments || defaults().payments, flags:j.flags || {}, settings:{...defaults().settings, ...j.settings}, cache:db.cache};
       save(); renderAll(); toast("読み込みました");
     } catch(_) { toast("このファイルは読み込めません"); }
   };
@@ -443,16 +508,22 @@ function openStation(s){
   const c = ctx(), p = priceFor(s, c.fuel), lastHere = [...db.records].filter(r => r.key === s.key).sort((a,b) => b.date - a.date)[0];
   let body = `<div class="card">
     <div class="row"><div class="l">距離</div><div class="r">${estMark(s)}${dist(bestDist(s))}${s.time ? `（約${Math.max(1, Math.round(s.time/60))}分）` : ""}</div></div>
-    ${s.brand ? `<div class="row"><div class="l">ブランド</div><div class="r">${esc(s.brand)}</div></div>` : ""}
+    ${s.brand ? `<div class="row"><div class="l">ブランド</div><div class="r">${esc(BRANDS[s.brand] || s.brand)}</div></div>` : ""}
     ${s.gogoId ? `<div class="row"><div class="l">gogo.gsの価格（${FUEL_LABEL[c.fuel]}）</div><div class="r">${s.gogo != null && s.gogoFuel === c.fuel ? price(s.gogo) + "円" : "投稿なし"}</div></div>` : ""}
     ${p ? `<div class="row"><div class="l">計算に使う価格</div><div class="r">${price(p.v)}円（${p.src === "gogo" ? "gogo.gs" : "自分で入力"}）</div></div>` : ""}
     ${lastHere ? `<div class="row"><div class="l">前回ここで給油</div><div class="r">${rel(lastHere.date)}</div></div>` : ""}</div>`;
-  if (p) { const k = cost(c, p.v, bestDist(s));
+  if (p) { const pay = payFor(s, p.v), k = cost(c, pay.eff, bestDist(s));
     body += `<div class="card"><h2>ここで${FUEL_LABEL[c.fuel]}を${c.liters}L入れると</h2>
+      <div class="row"><div class="l">お得な払い方</div><div class="r small" style="white-space:normal">${pay.best || pay.pts.length ? esc(payLabel(pay)) : "登録した支払い方法は使えません"}</div></div>
       <div class="row"><div class="l">移動で使うガソリン</div><div class="r num">${k.travelL.toFixed(2)}L（${yen(k.travel)}）</div></div>
       <div class="row"><div class="l">給油代</div><div class="r num">${yen(k.refuel)}</div></div>
       <div class="row"><div class="l b">合計</div><div class="r num b">${yen(k.total)}</div></div>
       <div class="row"><div class="l">実質単価</div><div class="r num">${k.eff.toFixed(1)}円/L</div></div></div>`; }
+  body += `<div class="card"><h2>このスタンドで使える支払い方法</h2>
+    <div class="row"><div class="l">コード決済</div><div class="r">${s.qr ? "対応（gogo.gsの情報）" : s.gogoId ? "対応の登録なし" : "不明"}</div></div>
+    <div class="row"><div class="l">クレジットカードが使えない店</div><input type="checkbox" id="nocard" ${flagsOf(s).noCard ? "checked" : ""}></div>
+    ${db.payments.filter(m => m.on).map(m => `<div class="row"><div class="l">${esc(m.name)}<div class="tiny">${KINDS[m.kind] || ""}</div></div><div class="r ${usable(m, s) ? "green" : "tiny"}">${usable(m, s) ? (p ? "−" + saving(m, p.v).toFixed(1) + "円/L" : "使える") : "使えない"}</div></div>`).join("")}
+    <div class="tiny" style="padding:6px 0 10px">クレジットカードは、ほとんどのスタンドで使えるものとして計算しています。使えない店はチェックを入れてください。</div></div>`;
   body += `<div class="card"><h2>自分で入力する価格（3日間はgogo.gsより優先）</h2>${FUELS.map(([f, l]) => { const q = priceOf(s.key, f);
       return `<div class="row"><div class="l">${l}${q ? `<div class="tiny ${stale(q.at) ? "orange" : ""}">最終更新 ${rel(q.at)}</div>` : ""}</div>
         <input id="p-${f}" inputmode="decimal" placeholder="未入力" value="${q ? price(q.v) : ""}"> 円/L</div>`; }).join("")}</div>
@@ -469,6 +540,7 @@ function openStation(s){
       save(); renderAll(); openStation(s); toast("保存しました");
     };
     $("recHere").onclick = () => openRecord(s);
+    $("nocard").onchange = e => { db.flags[s.key] = {...flagsOf(s), noCard: e.target.checked}; save(); renderAll(); openStation(s); };
   });
 }
 
@@ -533,6 +605,8 @@ document.addEventListener("click", e => {
   if (d) { if (confirm("この給油記録を削除しますか？")) { db.records = db.records.filter(r => r.id !== d.dataset.del); save(); renderAll(); } return; }
   if (e.target.id === "addrec") openRecord(null);
 });
+
+document.addEventListener("change", e => { if (e.target.id === "pay-filter") { db.settings.payFilter = e.target.value; save(); renderAll(); } });
 
 renderSet();
 renderAll(true);
