@@ -114,6 +114,9 @@ const STORE_KEY = "gasoku-v1";
 const OVERPASS = ["https://overpass-api.de/api/interpreter","https://maps.mail.ru/osm/tools/overpass/api/interpreter","https://overpass.private.coffee/api/interpreter","https://overpass.kumi.systems/api/interpreter"];
 const OSRM = "https://router.project-osrm.org";
 const MAX_ROUTE = 40;
+const GOGO = "https://gogo.gs/api/shop/around";
+const FUEL_MODE = {regular:0, premium:1, diesel:2};
+const MANUAL_FRESH = 3*86400*1000;
 
 const defaults = () => ({prices:{}, records:[], settings:{fuel:"regular",liters:30,kmpl:12,round:true,radius:5}, cache:null});
 let db = defaults();
@@ -171,9 +174,18 @@ function cost(c, p, meters){
   const travel = travelL * p, refuel = c.liters * p, total = travel + refuel;
   return {travelL, travel, refuel, total, eff: total / Math.max(c.liters, .1)};
 }
-function priceOf(key, fuel){ const p = db.prices[key]; return p && p[fuel] != null ? {v:p[fuel], at:p[fuel+"At"]} : null; }
+function priceOf(key, fuel){ const p = db.prices[key]; return p && p[fuel] != null ? {v:p[fuel], at:p[fuel+"At"], src:"me"} : null; }
+/* 自分で入れた価格が3日以内ならそれを優先、なければgogo.gsの価格 */
+function priceFor(s, fuel){
+  if (!s) return null;
+  const mine = priceOf(s.key, fuel);
+  const gogo = s.gogo != null && s.gogoFuel === fuel ? {v:s.gogo, at:null, src:"gogo"} : null;
+  if (mine && Date.now() - (mine.at || 0) < MANUAL_FRESH) return mine;
+  return gogo || mine;
+}
+const isOld = p => p && p.src === "me" && stale(p.at);
 function ranked(c){
-  return st.stations.map(s => { const p = priceOf(s.key, c.fuel); return {s, p, c: p ? cost(c, p.v, bestDist(s)) : null}; })
+  return st.stations.map(s => { const p = priceFor(s, c.fuel); return {s, p, c: p ? cost(c, p.v, bestDist(s)) : null}; })
     .sort((a,b) => a.c && b.c ? a.c.total - b.c.total : a.c ? -1 : b.c ? 1 : bestDist(a.s) - bestDist(b.s));
 }
 function setPrice(s, fuel, v, at = Date.now()){
@@ -205,6 +217,37 @@ async function overpass(q){
   }
   throw last;
 }
+const decode = s => { const t = document.createElement("textarea"); t.innerHTML = s; return t.value; };
+/* gogo.gsから現在地周辺のスタンドと価格を取得（検索1回につき1リクエスト） */
+async function gogoSearch(loc){
+  const fuel = db.settings.fuel;
+  const url = `${GOGO}?limit=100&lat=${loc.lat}&lon=${loc.lon}&zoom=13&price_mode=${FUEL_MODE[fuel]}&self=0&staff=0&open_24h=0&service_1=0&photo=0&qr=0&photo_date=0&reservation=0&tirehood=0&dist=${db.settings.radius}&dist_unit=km`;
+  const r = await fetch(url, {signal:AbortSignal.timeout(12000)});
+  const j = await r.json();
+  if (j.status !== "ok" || !j.result?.shops) throw new Error("gogo");
+  st.source = "gogo";
+  return j.result.shops.map(x => {
+    const lat = +x.lat, lon = +x.lon, mv = x.marker_view || "";
+    const name = decode((mv.match(/alt="([^"]*)"/) || [])[1] || "ガソリンスタンド");
+    const p = parseFloat((mv.match(/mb-0">\s*([\d.]+)\s*</) || [])[1]);
+    return {key:"gogo/" + x.ss_id, gogoId:String(x.ss_id), name, brand:"", lat, lon, straight:hav(loc, {lat, lon}), route:null, time:null, gogo: isFinite(p) ? p : null, gogoFuel: fuel};
+  }).filter(s => isFinite(s.lat) && !/灯油限定/.test(s.name)).sort((a,b) => a.straight - b.straight).slice(0, 80);
+}
+/* gogo.gsが使えないときの予備（OpenStreetMap。価格なし） */
+async function osmSearch(loc){
+  st.source = "osm";
+  const r = Math.round(db.settings.radius * 1000);
+  const q = `[out:json][timeout:25];nwr["amenity"="fuel"](around:${r},${loc.lat},${loc.lon});out center tags;`;
+  const data = await overpass(q);
+  const seen = new Set();
+  return (data.elements || []).map(e => {
+    const t = e.tags || {}, lat = e.lat ?? e.center?.lat, lon = e.lon ?? e.center?.lon;
+    if (lat == null) return null;
+    const name = t.name || (t.brand ? t.brand + "（名称不明）" : "ガソリンスタンド");
+    return {key:`${e.type}/${e.id}`, name, brand:t.brand || "", lat, lon, straight:hav(loc, {lat, lon}), route:null, time:null};
+  }).filter(s => s && !seen.has(s.key) && seen.add(s.key))
+    .sort((a,b) => a.straight - b.straight).slice(0, 80);
+}
 async function search(){
   if (st.searching) return;
   st.searching = true; st.error = null; renderAll();
@@ -212,17 +255,7 @@ async function search(){
     const loc = await locate();
     if (!loc) return;
     centerMap(true);
-    const r = Math.round(db.settings.radius * 1000);
-    const q = `[out:json][timeout:25];nwr["amenity"="fuel"](around:${r},${loc.lat},${loc.lon});out center tags;`;
-    const data = await overpass(q);
-    const seen = new Set();
-    st.stations = (data.elements || []).map(e => {
-      const t = e.tags || {}, lat = e.lat ?? e.center?.lat, lon = e.lon ?? e.center?.lon;
-      if (lat == null) return null;
-      const name = t.name || (t.brand ? t.brand + "（名称不明）" : "ガソリンスタンド");
-      return {key:`${e.type}/${e.id}`, name, brand:t.brand || "", lat, lon, straight:hav(loc, {lat, lon}), route:null, time:null};
-    }).filter(s => s && !seen.has(s.key) && seen.add(s.key))
-      .sort((a,b) => a.straight - b.straight).slice(0, 80);
+    st.stations = (await gogoSearch(loc).catch(() => null)) || await osmSearch(loc);
     if (!st.stations.length) st.error = `半径${db.settings.radius}km以内にガソスタが見つかりませんでした。設定で範囲を広げてみてください。`;
     renderAll();
     await routes(loc);
@@ -254,7 +287,7 @@ async function routeTo(s){
 
 /* ---------- 地図 ---------- */
 const map = L.map("map", {zoomControl:false, attributionControl:true}).setView([36.56, 136.65], 13);
-L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom:19, attribution:"© OpenStreetMap contributors"}).addTo(map);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {maxZoom:19, attribution:"価格 gogo.gs ｜ © OpenStreetMap contributors"}).addTo(map);
 const layer = L.layerGroup().addTo(map);
 let meMarker = null, centered = false;
 function centerMap(force){
@@ -269,7 +302,7 @@ function renderMap(){
   const lastKey = [...db.records].sort((a,b) => b.date - a.date)[0]?.key;
   layer.clearLayers();
   for (const x of list) {
-    const color = best && x === best ? "var(--green)" : !x.p ? "var(--gray)" : stale(x.p.at) ? "var(--orange)" : "var(--blue)";
+    const color = best && x === best ? "var(--green)" : !x.p ? "var(--gray)" : isOld(x.p) ? "var(--orange)" : "var(--blue)";
     const label = (x.s.key === lastKey ? "↺ " : "") + (x.p ? price(x.p.v) : "−");
     const icon = L.divIcon({className:"", iconSize:[0,0], iconAnchor:[0,0],
       html:`<div class="pin"><span style="background:${color}">${esc(label)}</span><i style="border-top-color:${color}"></i></div>`});
@@ -297,7 +330,7 @@ function renderRank(){
   const last = [...db.records].sort((a,b) => b.date - a.date)[0];
   if (last) {
     const s = st.stations.find(x => x.key === last.key) || lastStationObj(last);
-    const p = priceOf(last.key, c.fuel)?.v ?? last.price;
+    const p = priceFor(s, c.fuel)?.v ?? last.price;
     const k = cost(c, p, bestDist(s));
     const diff = bestTotal != null ? k.total - bestTotal : null;
     h += `<div class="card"><h2>前回給油したスタンド</h2><div class="row tap" data-open="${esc(s.key)}"><div class="l">
@@ -315,8 +348,8 @@ function renderRank(){
     const rank = x.c ? ++n : null;
     h += `<div class="row tap" data-open="${esc(x.s.key)}">
       <div class="rank ${rank === 1 ? "first" : ""}">${rank ?? "−"}</div>
-      <div class="l"><div class="b">${esc(x.s.name)} ${x.p ? `<span class="num ${stale(x.p.at) ? "orange" : ""}" style="float:right">${price(x.p.v)}円</span>` : ""}</div>
-        <div class="tiny">${estMark(x.s)}${dist(bestDist(x.s))}${x.s.time ? ` ・ ${Math.max(1, Math.round(x.s.time/60))}分` : ""}${x.p?.at ? ` ・ 価格 ${rel(x.p.at)}` : ""}</div>
+      <div class="l"><div class="b">${esc(x.s.name)} ${x.p ? `<span class="num ${isOld(x.p) ? "orange" : ""}" style="float:right">${price(x.p.v)}円</span>` : ""}</div>
+        <div class="tiny">${estMark(x.s)}${dist(bestDist(x.s))}${x.s.time ? ` ・ ${Math.max(1, Math.round(x.s.time/60))}分` : ""}${x.p ? (x.p.src === "gogo" ? " ・ 価格 gogo.gs" : ` ・ 自分の価格 ${rel(x.p.at)}`) : ""}</div>
         ${x.c ? `<div class="small">移動 ${yen(x.c.travel)} ・ 実質 ${x.c.eff.toFixed(1)}円/L<span style="float:right" class="num"><b>${yen(x.c.total)}</b>${rank > 1 ? ` <span class="orange tiny">${signedYen(x.c.total - bestTotal)}</span>` : ""}</span></div>`
               : `<div class="small blue">価格未登録 — タップして入力</div>`}
       </div></div>`;
@@ -373,9 +406,9 @@ function renderSet(){
     <div class="row small">記録はこのiPhoneの中だけに保存されます。機種変更の前などに書き出しておくと安心です。</div>
     <div class="row"><button class="btn sec" id="export">バックアップを書き出す</button></div>
     <div class="row"><label class="btn sec" style="margin:8px 0">バックアップを読み込む<input type="file" id="import" accept="application/json,.json" hidden></label></div></div>
-    <div class="tiny" style="padding:0 4px">地図・スタンド情報 © OpenStreetMap contributors ／ 道のり計算 OSRM</div>`;
+    <div class="tiny" style="padding:0 4px">価格・スタンド情報 gogo.gs ／ 地図 © OpenStreetMap contributors ／ 道のり計算 OSRM</div>`;
   const bind = (id, fn) => $(id).addEventListener("change", e => { fn(e.target); save(); renderAll(true); toast("保存しました"); });
-  bind("s-fuel", t => s.fuel = t.value);
+  bind("s-fuel", t => { s.fuel = t.value; setTimeout(search, 0); });
   bind("s-liters", t => { const v = num(t.value); if (v > 0 && v <= 200) s.liters = v; });
   bind("s-kmpl", t => { const v = num(t.value); if (v > 0 && v <= 60) s.kmpl = v; });
   bind("s-round", t => s.round = t.checked);
@@ -407,10 +440,12 @@ function closeSheet(){ $("sheetbg").classList.remove("on"); }
 $("sheetbg").addEventListener("click", e => { if (e.target.id === "sheetbg") closeSheet(); });
 
 function openStation(s){
-  const c = ctx(), p = priceOf(s.key, c.fuel), lastHere = [...db.records].filter(r => r.key === s.key).sort((a,b) => b.date - a.date)[0];
+  const c = ctx(), p = priceFor(s, c.fuel), lastHere = [...db.records].filter(r => r.key === s.key).sort((a,b) => b.date - a.date)[0];
   let body = `<div class="card">
     <div class="row"><div class="l">距離</div><div class="r">${estMark(s)}${dist(bestDist(s))}${s.time ? `（約${Math.max(1, Math.round(s.time/60))}分）` : ""}</div></div>
     ${s.brand ? `<div class="row"><div class="l">ブランド</div><div class="r">${esc(s.brand)}</div></div>` : ""}
+    ${s.gogoId ? `<div class="row"><div class="l">gogo.gsの価格（${FUEL_LABEL[c.fuel]}）</div><div class="r">${s.gogo != null && s.gogoFuel === c.fuel ? price(s.gogo) + "円" : "投稿なし"}</div></div>` : ""}
+    ${p ? `<div class="row"><div class="l">計算に使う価格</div><div class="r">${price(p.v)}円（${p.src === "gogo" ? "gogo.gs" : "自分で入力"}）</div></div>` : ""}
     ${lastHere ? `<div class="row"><div class="l">前回ここで給油</div><div class="r">${rel(lastHere.date)}</div></div>` : ""}</div>`;
   if (p) { const k = cost(c, p.v, bestDist(s));
     body += `<div class="card"><h2>ここで${FUEL_LABEL[c.fuel]}を${c.liters}L入れると</h2>
@@ -418,12 +453,13 @@ function openStation(s){
       <div class="row"><div class="l">給油代</div><div class="r num">${yen(k.refuel)}</div></div>
       <div class="row"><div class="l b">合計</div><div class="r num b">${yen(k.total)}</div></div>
       <div class="row"><div class="l">実質単価</div><div class="r num">${k.eff.toFixed(1)}円/L</div></div></div>`; }
-  body += `<div class="card"><h2>看板の価格</h2>${FUELS.map(([f, l]) => { const q = priceOf(s.key, f);
+  body += `<div class="card"><h2>自分で入力する価格（3日間はgogo.gsより優先）</h2>${FUELS.map(([f, l]) => { const q = priceOf(s.key, f);
       return `<div class="row"><div class="l">${l}${q ? `<div class="tiny ${stale(q.at) ? "orange" : ""}">最終更新 ${rel(q.at)}</div>` : ""}</div>
         <input id="p-${f}" inputmode="decimal" placeholder="未入力" value="${q ? price(q.v) : ""}"> 円/L</div>`; }).join("")}</div>
     <button class="btn pri" id="savep">価格を保存</button>
-    <div class="tiny" style="margin:-2px 4px 10px">同じ価格のまま保存すると「今日確認した」として日時だけ更新します。給油を記録すると自動で更新されます。</div>
+    <div class="tiny" style="margin:-2px 4px 10px">gogo.gsの価格が古い・違うときに入力してください。入力から3日間はこちらを使い、その後はgogo.gsの価格に戻ります。給油を記録すると自動で入ります。</div>
     <button class="btn sec" id="recHere">⛽ ここで給油を記録</button>
+    ${s.gogoId ? `<a class="btn sec" href="https://gogo.gs/shop/${encodeURIComponent(s.gogoId)}" target="_blank" rel="noopener">gogo.gsで店舗情報を見る</a>` : ""}
     <a class="btn sec" href="${navUrl(s)}" target="_blank" rel="noopener">🚗 ここへ行く（マップで経路案内）</a>`;
   openSheet(s.name, body, () => {
     $("savep").onclick = () => {
@@ -455,7 +491,7 @@ function openRecord(initial){
     : `<div class="empty">近くのガソスタがまだ見つかっていません。地図タブの「更新」で検索してから記録してください。</div>`;
   openSheet("給油を記録", body, () => {
     if (!cands.length) return;
-    const fill = () => { const q = priceOf($("r-st").value, $("r-fuel").value); if (q && !$("r-p").dataset.touched) $("r-p").value = price(q.v); calc(); };
+    const fill = () => { const q = priceFor(cands.find(x => x.key === $("r-st").value), $("r-fuel").value); if (q && !$("r-p").dataset.touched) $("r-p").value = price(q.v); calc(); };
     const calc = () => { const l = num($("r-l").value), p = num($("r-p").value); $("r-total").textContent = l && p ? yen(l*p) : "−"; $("sh-right").disabled = !(l > 0 && p > 0); };
     $("r-st").onchange = fill; $("r-fuel").onchange = fill;
     $("r-l").oninput = calc; $("r-p").oninput = () => { $("r-p").dataset.touched = 1; calc(); };
