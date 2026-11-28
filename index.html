@@ -111,7 +111,7 @@ input[type=checkbox]{width:22px;height:22px;accent-color:var(--green)}
 const FUELS = [["regular","レギュラー"],["premium","ハイオク"],["diesel","軽油"]];
 const FUEL_LABEL = Object.fromEntries(FUELS);
 const STORE_KEY = "gasoku-v1";
-const OVERPASS = ["https://overpass-api.de/api/interpreter","https://overpass.kumi.systems/api/interpreter"];
+const OVERPASS = ["https://overpass-api.de/api/interpreter","https://maps.mail.ru/osm/tools/overpass/api/interpreter","https://overpass.private.coffee/api/interpreter","https://overpass.kumi.systems/api/interpreter"];
 const OSRM = "https://router.project-osrm.org";
 const MAX_ROUTE = 40;
 
@@ -195,8 +195,11 @@ async function overpass(q){
   let last;
   for (const url of OVERPASS) {
     try {
-      const r = await fetch(url, {method:"POST", headers:{"Content-Type":"application/x-www-form-urlencoded"}, body:"data="+encodeURIComponent(q)});
-      if (r.ok) return await r.json();
+      const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 12000);
+      const r = await fetch(url, {method:"POST", headers:{"Content-Type":"application/x-www-form-urlencoded"}, body:"data="+encodeURIComponent(q), signal:ac.signal});
+      const text = r.ok ? await r.text() : "";
+      clearTimeout(timer);
+      if (text.startsWith("{")) return JSON.parse(text);
       last = new Error("HTTP " + r.status);
     } catch(e) { last = e; }
   }
@@ -234,7 +237,7 @@ async function routes(loc){
   if (!targets.length) return;
   const coords = [[loc.lon, loc.lat], ...targets.map(s => [s.lon, s.lat])].map(c => c.join(",")).join(";");
   try {
-    const r = await fetch(`${OSRM}/table/v1/driving/${coords}?sources=0&annotations=distance,duration`);
+    const r = await fetch(`${OSRM}/table/v1/driving/${coords}?sources=0&annotations=distance,duration`, {signal:AbortSignal.timeout(15000)});
     const j = await r.json();
     if (j.code !== "Ok") return;
     targets.forEach((s, i) => { const d = j.distances?.[0]?.[i+1], t = j.durations?.[0]?.[i+1]; if (d != null) { s.route = d; s.time = t; } });
@@ -243,7 +246,7 @@ async function routes(loc){
 async function routeTo(s){
   if (!st.loc) return null;
   try {
-    const r = await fetch(`${OSRM}/route/v1/driving/${st.loc.lon},${st.loc.lat};${s.lon},${s.lat}?overview=false`);
+    const r = await fetch(`${OSRM}/route/v1/driving/${st.loc.lon},${st.loc.lat};${s.lon},${s.lat}?overview=false`, {signal:AbortSignal.timeout(15000)});
     const j = await r.json();
     return j.code === "Ok" ? {d:j.routes[0].distance, t:j.routes[0].duration} : null;
   } catch(e) { return null; }
