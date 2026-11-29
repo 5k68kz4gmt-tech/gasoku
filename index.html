@@ -44,6 +44,7 @@ nav button.on{color:var(--green)}
 .tiny{font-size:12px;color:var(--sub)}
 .b{font-weight:700}
 .num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.chip{display:inline-block;font-size:11px;font-weight:600;padding:2px 8px;border-radius:99px;margin:3px 4px 0 0;line-height:1.5}.chip.ok{background:#dff3e5;color:#16733a}.chip.ng{background:#ececec;color:#8a8a8a}.chip.no{background:#fff1d6;color:#9a5b00}
 .green{color:var(--green)}.orange{color:var(--orange)}.blue{color:var(--blue)}.red{color:var(--red)}
 .tap{cursor:pointer}
 .rank{width:26px;text-align:center;font-weight:700;color:var(--sub);align-self:flex-start;padding-top:1px}
@@ -200,6 +201,21 @@ function usable(m, s){
   if (m.kind === "card") return !flagsOf(s).noCard;
   return true;
 }
+function whyNot(m, s){
+  if (!m.on) return "オフ";
+  if (m.brands && m.brands.length && !m.brands.includes(String(s.brand))) return s.brand ? "系列が違う" : "系列不明";
+  if (m.kind === "qr" && !s.qr) return "対応なし";
+  if (m.kind === "card" && flagsOf(s).noCard) return "使えない店";
+  return "";
+}
+const points = () => db.payments.filter(m => m.kind === "point" && m.on);
+/* ポイントカードが使えるかを、1枚ずつ ✓／× で見せる */
+function pointChips(s, long){
+  const ps = points();
+  if (!ps.length) return `<span class="chip no">ポイントカード未登録</span>`;
+  return ps.map(m => { const w = whyNot(m, s);
+    return w ? `<span class="chip ng">× ${esc(m.name)}${long ? "（" + w + "）" : ""}</span>` : `<span class="chip ok">✓ ${esc(m.name)}</span>`; }).join("");
+}
 const saving = (m, p) => p * (+m.rate || 0) / 100 + (+m.perL || 0);
 /* いちばん得な支払い1つ＋併用できるポイントを足して、実質の単価を出す */
 function payFor(s, p){
@@ -215,12 +231,13 @@ function passFilter(s){
   if (!f) return true;
   if (f === "qr") return !!s.qr;
   if (f === "card") return !flagsOf(s).noCard;
+  if (f === "point") return points().some(m => usable(m, s));
   const m = db.payments.find(x => x.id === f);
   return m ? usable({...m, on:true}, s) : true;
 }
 function filterSelect(){
   const f = db.settings.payFilter || "";
-  const opts = [["", "すべて"], ["card", "クレジットカードが使える"], ["qr", "コード決済が使える"], ...db.payments.filter(m => m.on).map(m => [m.id, m.name + "が使える"])];
+  const opts = [["", "すべて"], ["point", "ポイントカードが使える"], ["card", "クレジットカードが使える"], ["qr", "コード決済が使える"], ...db.payments.filter(m => m.on).map(m => [m.id, m.name + "が使える"])];
   return `<select id="pay-filter">${opts.map(([v, l]) => `<option value="${esc(v)}" ${v === f ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>`;
 }
 function ranked(c){
@@ -391,6 +408,7 @@ function renderRank(){
       <div class="rank ${rank === 1 ? "first" : ""}">${rank ?? "−"}</div>
       <div class="l"><div class="b">${esc(x.s.name)} ${x.p ? `<span class="num ${isOld(x.p) ? "orange" : ""}" style="float:right">${price(x.p.v)}円</span>` : ""}</div>
         <div class="tiny">${BRANDS[x.s.brand] ? esc(BRANDS[x.s.brand]) + " ・ " : ""}${x.s.qr ? "コード決済可 ・ " : ""}${estMark(x.s)}${dist(bestDist(x.s))}${x.s.time ? ` ・ ${Math.max(1, Math.round(x.s.time/60))}分` : ""}${x.p ? (x.p.src === "gogo" ? " ・ 価格 gogo.gs" : ` ・ 自分の価格 ${rel(x.p.at)}`) : ""}</div>
+        <div>${pointChips(x.s)}</div>
         ${x.c && (x.pay.best || x.pay.pts.length) ? `<div class="tiny green">${esc(payLabel(x.pay))}</div>` : ""}
         ${x.c ? `<div class="small">移動 ${yen(x.c.travel)} ・ 実質 ${x.c.eff.toFixed(1)}円/L<span style="float:right" class="num"><b>${yen(x.c.total)}</b>${rank > 1 ? ` <span class="orange tiny">${signedYen(x.c.total - bestTotal)}</span>` : ""}</span></div>`
               : `<div class="small blue">価格未登録 — タップして入力</div>`}
@@ -453,6 +471,7 @@ function renderSet(){
       <div class="row small" style="flex-wrap:wrap;gap:6px 14px">${Object.entries(BRANDS).map(([k, l]) => `<label style="display:flex;align-items:center;gap:4px"><input type="checkbox" class="pm-brand" value="${k}" ${m.brands && m.brands.includes(k) ? "checked" : ""}>${l}</label>`).join("")}</div>
       <div class="row"><button class="del pm-del">この支払い方法を削除</button></div></div>`).join("")}
     <div class="row"><button class="btn sec" id="pm-add">＋ 支払い方法を追加</button></div>
+    <div class="row"><button class="btn sec" id="pt-add">＋ ポイントカードを追加</button></div>
     <div class="tiny" style="padding:6px 0 10px">系列を1つも選ばなければ、どのスタンドでも使える扱いです。「ポイントカード（併用）」は支払いとは別に上乗せして計算します。還元率の初期値は目安なので、自分のカードの条件に合わせて直してください。</div></div>
     <div class="card"><h2>計算方法</h2><div class="row small">合計 ＝ 価格 ×（入れる量 ＋ 移動で使う量）<br>移動で使う量 ＝ 道のり距離（往復）÷ 燃費<br>燃費は給油記録（満タン＋距離計）から計算できればそちらを優先します。</div></div>
     <div class="card"><h2>データのバックアップ</h2>
@@ -477,6 +496,7 @@ function renderSet(){
     el.querySelectorAll(".pm-brand").forEach(cb => cb.onchange = () => { m.brands = [...el.querySelectorAll(".pm-brand:checked")].map(x => x.value); pmSave(1); });
     el.querySelector(".pm-del").onclick = () => { if (confirm(`「${m.name}」を削除しますか？`)) { db.payments.splice(+el.dataset.i, 1); save(); renderSet(); renderAll(true); } };
   });
+  $("pt-add").onclick = () => { db.payments.push({id:"p" + Date.now().toString(36), name:"新しいポイントカード", kind:"point", rate:0.5, perL:0, brands:[], on:true}); save(); renderSet(); };
   $("pm-add").onclick = () => { db.payments.push({id:"p" + Date.now().toString(36), name:"新しい支払い方法", kind:"card", rate:0, perL:0, brands:[], on:true}); save(); renderSet(); };
   $("export").onclick = () => {
     const blob = new Blob([JSON.stringify({prices:db.prices, records:db.records, payments:db.payments, flags:db.flags, settings:db.settings}, null, 1)], {type:"application/json"});
@@ -519,10 +539,15 @@ function openStation(s){
       <div class="row"><div class="l">給油代</div><div class="r num">${yen(k.refuel)}</div></div>
       <div class="row"><div class="l b">合計</div><div class="r num b">${yen(k.total)}</div></div>
       <div class="row"><div class="l">実質単価</div><div class="r num">${k.eff.toFixed(1)}円/L</div></div></div>`; }
-  body += `<div class="card"><h2>このスタンドで使える支払い方法</h2>
+  body += `<div class="card"><h2>ポイントカード（ここで使えるか）</h2>
+    ${points().length ? points().map(m => { const w = whyNot(m, s);
+      return `<div class="row"><div class="l b">${esc(m.name)}<div class="tiny">${m.brands && m.brands.length ? "使える系列：" + esc(m.brands.map(b => BRANDS[b] || b).join("・")) : "どのスタンドでも使える設定"}</div></div>
+        <div class="r ${w ? "tiny" : "green b"}">${w ? "× 使えない（" + w + "）" : "✓ 使える" + (p ? "　−" + saving(m, p.v).toFixed(1) + "円/L" : "")}</div></div>`; }).join("")
+      : `<div class="row small">ポイントカードが登録されていません。設定タブの「自分の支払い方法」から追加してください。</div>`}</div>
+  <div class="card"><h2>このスタンドで使える支払い方法</h2>
     <div class="row"><div class="l">コード決済</div><div class="r">${s.qr ? "対応（gogo.gsの情報）" : s.gogoId ? "対応の登録なし" : "不明"}</div></div>
     <div class="row"><div class="l">クレジットカードが使えない店</div><input type="checkbox" id="nocard" ${flagsOf(s).noCard ? "checked" : ""}></div>
-    ${db.payments.filter(m => m.on).map(m => `<div class="row"><div class="l">${esc(m.name)}<div class="tiny">${KINDS[m.kind] || ""}</div></div><div class="r ${usable(m, s) ? "green" : "tiny"}">${usable(m, s) ? (p ? "−" + saving(m, p.v).toFixed(1) + "円/L" : "使える") : "使えない"}</div></div>`).join("")}
+    ${db.payments.filter(m => m.on && m.kind !== "point").map(m => `<div class="row"><div class="l">${esc(m.name)}<div class="tiny">${KINDS[m.kind] || ""}</div></div><div class="r ${usable(m, s) ? "green" : "tiny"}">${usable(m, s) ? (p ? "−" + saving(m, p.v).toFixed(1) + "円/L" : "使える") : "使えない"}</div></div>`).join("")}
     <div class="tiny" style="padding:6px 0 10px">クレジットカードは、ほとんどのスタンドで使えるものとして計算しています。使えない店はチェックを入れてください。</div></div>`;
   body += `<div class="card"><h2>自分で入力する価格（3日間はgogo.gsより優先）</h2>${FUELS.map(([f, l]) => { const q = priceOf(s.key, f);
       return `<div class="row"><div class="l">${l}${q ? `<div class="tiny ${stale(q.at) ? "orange" : ""}">最終更新 ${rel(q.at)}</div>` : ""}</div>
